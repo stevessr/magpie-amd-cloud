@@ -1,7 +1,7 @@
 {
   "name": "magpie-amd-cloud",
-  "version": "0.1.0",
-  "description": "OpenCode provider plugin: AMD Radeon Cloud (AMD GPU Cloud) free shared Model APIs for magpie",
+  "version": "0.2.0",
+  "description": "OpenCode provider plugin: AMD Radeon Cloud (AMD GPU Cloud) free shared Model APIs for magpie, with System One decision models",
   "type": "module",
   "main": "./index.mjs",
   "files": [
@@ -22,7 +22,9 @@
     "amd-cloud",
     "radeon",
     "auth",
-    "provider"
+    "provider",
+    "systemone",
+    "decision-model"
   ],
   "license": "MIT",
   "author": "aqiu817",

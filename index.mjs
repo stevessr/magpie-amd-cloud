@@ -9,6 +9,11 @@
 // 插件的 loader 提供 baseURL，鉴权头由 magpie 按 API key 登录自动补上
 // （Authorization: Bearer …），我们只额外改写 User-Agent。
 //
+// 两站还各带 3 个决策模型（System One：Clef / d3 / d3-flash，输出模态 decision）。
+// 它们不是 chat 模型，而是 magpie 路由组的分类器：供应商声明 decide，模型标
+// decides —— magpie 把问题以 POST {baseURL}/systemone 发给 loader 的 fetch，
+// 对 agent 隐藏这些模型，并拒绝发给它们的对话请求。见 lib/catalog.mjs。
+//
 // 两站差异：
 //   国内站：额度走 Model API 主机的 /v1/usage（滚动 24h 花费窗口，pts 点数口径）。
 //   国际站：key 在 notebooks.amd.com/tokenlab 手动签发、30 天有效；无用量查询端点
@@ -39,7 +44,8 @@ function retryDelay(header, now) {
 
 // lab 的 fetch：透传请求，并从响应里抓 usage.cost（TokenLab 自报的 points 消耗，
 // 非标字段）按账号持久化累计——magpie 网关不认识该字段，插件自己记账给 usage 钩子用。
-// 流式响应的 usage 在最后一个 chunk，后台 reader 逐块累计缓冲后提取（不阻塞主流）。
+// 流式响应的 usage 在最后一个 chunk，后台 reader 逐块累计缓冲后提取（不阻塞主流）；
+// 决策（System One）响应是普通 JSON，与聊天响应同一处取 cost（网关不给就什么也不记）。
 function labFetch(key) {
   return async function fetch(input, init) {
     const headers = new Headers(init?.headers)
@@ -49,7 +55,7 @@ function labFetch(key) {
     const res = await globalThis.fetch(input, { ...init, headers })
     try {
       const url = String(input)
-      if (res.ok && url.includes("/chat/completions")) {
+      if (res.ok && (url.includes("/chat/completions") || url.includes("/systemone"))) {
         const model = (() => {
           try {
             return JSON.parse(String(init?.body)).model
@@ -58,7 +64,7 @@ function labFetch(key) {
           }
         })()
         const ct = res.headers.get("content-type") ?? ""
-        if (ct.includes("text/event-stream")) {
+        if (url.includes("/chat/completions") && ct.includes("text/event-stream")) {
           // clone 给后台 reader 扫描，不碰返回给 magpie 的那条流
           const clone = res.clone()
           ;(async () => {
@@ -91,8 +97,8 @@ function labFetch(key) {
 }
 
 // 两个供应商共享同一套钩子形状，只差 id / 展示名 / baseURL / 兜底表 / usage 实现 / key 形状 /
-// fetch 形状（lab 要在响应里抓 points 记账）。
-function makePlugin({ provider, name, base, fallbacks, usage, keyPlaceholder = "rc-…", makeFetch }) {
+// fetch 形状（lab 要在响应里抓 points 记账）/ 是否声明决策 API（System One）。
+function makePlugin({ provider, name, base, fallbacks, usage, keyPlaceholder = "rc-…", makeFetch, decide = false }) {
   // 站点由工厂隔离；同一 key 只保留一份目录和一次在途刷新。
   const catalogs = new Map()
 
@@ -140,6 +146,10 @@ function makePlugin({ provider, name, base, fallbacks, usage, keyPlaceholder = "
           api: base,
           models: fallbacks,
         }
+        // 决策模型（System One）：magpie 只对声明了 decide 的供应商提供分类器，
+        // 问题经 loader 的 fetch 发往 POST {baseURL}/systemone。用 ??= 尊重用户
+        // 在 plugins.json 里显式关掉（false）的选择。
+        if (decide) cfg.provider[provider].decide ??= true
       },
 
       auth: {
@@ -188,6 +198,8 @@ export const AmdCloudPlugin = makePlugin({
   name: "AMD Cloud",
   base: MODEL_API_BASE,
   fallbacks: FALLBACK_MODELS,
+  // 国内站带 System One 决策模型：Clef / d3 / d3-flash（/v1/systemone）。
+  decide: true,
   // 国内站额度：滚动 24h 花费窗口（pts 口径），来自 Model API 主机的 /v1/usage。
   async usage(getAuth) {
     const auth = await getAuth()
@@ -216,6 +228,8 @@ export const AmdCloudLabPlugin = makePlugin({
   fallbacks: LAB_FALLBACK_MODELS,
   keyPlaceholder: "tl-…",
   makeFetch: labFetch,
+  // 国际站控制台同样列出 Clef / d3 / d3-flash，/v1/systemone 路由存在（无 key 401）。
+  decide: true,
   // 国际站没有用量端点（/v1/usage 404）；points 是 30 天周期总量（非每日重置）。
   // 窗口给「本地预估已用」：插件从每次响应的 usage.cost 自行累计（进程内），
   // 与个人页的实际余额对不上属预期——精确值与续期都在个人页操作。

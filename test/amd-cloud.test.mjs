@@ -5,11 +5,14 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import {
+  DECISION_CONTEXT,
+  DECISION_FALLBACK_MODELS,
   FALLBACK_MODELS,
   LAB_FALLBACK_MODELS,
   catalogToModels,
   entryToModel,
   isChatModel,
+  isDecisionModel,
   perMillion,
 } from "../lib/catalog.mjs"
 import { usageToMagpie } from "../lib/usage.mjs"
@@ -88,6 +91,44 @@ const DOC_MODEL_ENTRY = {
   stability: "stable",
 }
 
+// GET /v1/models 里的决策模型条目（2026-11-29 真实目录逐字，价格同低价档）。
+// 注意 supported_parameters 为空、context_length 为 0、输出模态是 decision。
+const DOC_DECISION_ENTRY = {
+  id: "d3-flash",
+  name: "d3-flash",
+  aliases: [],
+  description: "Dynamic aux-router service managed by Model Ops",
+  family: "custom",
+  output: ["decision"],
+  architecture: {
+    input_modalities: ["text", "image"],
+    output_modalities: ["decision"],
+    tokenizer: "GPT",
+  },
+  top_provider: { is_moderated: true },
+  providers: [
+    {
+      providerId: "self-dploy",
+      externalId: "d3-flash",
+      pricing: { prompt: "3.5e-8", completion: "0", input_cache_read: null },
+      streaming: false,
+      vision: true,
+      tools: false,
+      parallelToolCalls: false,
+      reasoning: false,
+      stability: "experimental",
+      ocr: false,
+    },
+  ],
+  pricing: { prompt: "3.5e-8", completion: "0", input_cache_read: null },
+  context_length: 0,
+  supported_parameters: [],
+  json_output: false,
+  structured_outputs: false,
+  free: false,
+  stability: "experimental",
+}
+
 // ---------- platform ----------
 
 test("addresses match the official docs", () => {
@@ -119,9 +160,20 @@ test("factory produces two providers with distinct ids, names and bases", async 
   assert.equal(cfgCn.provider["amd-cloud"].name, "AMD Cloud")
   assert.equal(cfgLab.provider["amd-cloud-lab"].name, "AMD Cloud Lab")
 
-  // 兜底表各就各位
-  assert.equal(Object.keys(cfgCn.provider["amd-cloud"].models).length, 2)
-  assert.equal(Object.keys(cfgLab.provider["amd-cloud-lab"].models).length, 7)
+  // 兜底表各就各位：聊天模型 + 3 个决策模型（Clef / d3 / d3-flash）
+  assert.equal(Object.keys(cfgCn.provider["amd-cloud"].models).length, 5)
+  assert.equal(Object.keys(cfgLab.provider["amd-cloud-lab"].models).length, 10)
+
+  // 决策 API（System One）：供应商声明 decide，模型标 decides
+  assert.equal(cfgCn.provider["amd-cloud"].decide, true)
+  assert.equal(cfgLab.provider["amd-cloud-lab"].decide, true)
+  for (const id of ["Clef", "d3", "d3-flash"]) {
+    assert.equal(cfgCn.provider["amd-cloud"].models[id].decides, true, id)
+    assert.equal(cfgLab.provider["amd-cloud-lab"].models[id].decides, true, id)
+    // 决策模型不生成文本，output 上限为 0
+    assert.equal(cfgCn.provider["amd-cloud"].models[id].limit.output, 0, id)
+    assert.equal(cfgCn.provider["amd-cloud"].models[id].limit.context, DECISION_CONTEXT, id)
+  }
 
   // lab 无用量端点：窗口来自本地预估（未记录请求时为空），并指向个人页
   const u = await hooksLab.auth.usage(async () => ({ type: "api", key: "factory-test-key" }))
@@ -135,6 +187,11 @@ test("factory produces two providers with distinct ids, names and bases", async 
   // provider.models 未登录时原样返回
   const sentinel = { a: 1 }
   assert.equal(await hooksLab.provider.models(sentinel, {}), sentinel)
+  // decide 只是默认值：plugins.json 里的同名配置可以关掉它
+  const custom = { provider: { "amd-cloud": { name: "Custom", decide: false, models: {} } } }
+  await hooksCn.config(custom)
+  assert.equal(custom.provider["amd-cloud"].decide, false)
+  assert.equal(custom.provider["amd-cloud"].name, "Custom")
 })
 
 test("lab fallback pricing matches the console (2026-11-13)", () => {
@@ -152,6 +209,12 @@ test("lab fallback pricing matches the console (2026-11-13)", () => {
   }
   assert.equal(lab["MiniCPM5-2B"].modalities, undefined)
   assert.equal(lab["DeepSeek-V4-Flash"].modalities, undefined)
+  // 决策模型（Clef / d3 / d3-flash）：与国内站同一套，标 decides
+  for (const id of ["Clef", "d3", "d3-flash"]) {
+    assert.deepEqual(lab[id], DECISION_FALLBACK_MODELS[id], id)
+    assert.equal(lab[id].decides, true, id)
+    assert.equal(lab[id].modalities, undefined, id)
+  }
 })
 
 test("entryToModel keeps base cost when catalog has no pricing (TokenLab shape)", () => {
@@ -242,6 +305,18 @@ test("concurrent model queries share one request but keep each caller's model de
   const models = await results
   assert.equal(requests, 1)
   assert.deepEqual(models.map((m) => m.X.limit.output), [4096, 8192, 16384])
+})
+
+test("provider.models keeps decision models and marks them decides", async (t) => {
+  modelServer(t, async () => Response.json({ data: [DOC_MODEL_ENTRY, DOC_DECISION_ENTRY] }))
+  const { provider } = await AmdCloudPlugin()
+  const models = await provider.models(FALLBACK_MODELS, apiAuth("decide-key"))
+  assert.deepEqual(Object.keys(models).sort(), ["DeepSeek-V4-Flash", "d3-flash"])
+  assert.equal(models["d3-flash"].decides, true)
+  assert.equal(models["d3-flash"].limit.output, 0)
+  assert.equal(models["DeepSeek-V4-Flash"].decides, undefined)
+  // 静态兜底表里也有它们：目录拉不到时分类器仍然可选
+  assert.equal(FALLBACK_MODELS["d3-flash"].decides, true)
 })
 
 test("429 serves the last good catalog throughout Retry-After without blocking chat or usage", async (t) => {
@@ -446,6 +521,27 @@ test("entryToModel: base capabilities kept when catalog omits providers; explici
   assert.equal(m2.tool_call, false)
 })
 
+test("entryToModel maps a System One decision entry", () => {
+  const m = entryToModel(DOC_DECISION_ENTRY)
+  assert.equal(m.id, "d3-flash")
+  // 目录 context_length 0 = 未知：决策模型落到 32k 保守值，输出 0（不生成文本）
+  assert.equal(m.limit.context, DECISION_CONTEXT)
+  assert.equal(m.limit.output, 0)
+  assert.equal(m.decides, true)
+  assert.equal(m.reasoning, false)
+  assert.equal(m.tool_call, false)
+  // 不能带 modalities：magpie 的 pluginTalks 会把「有输出但不含 text/image/video」
+  // 的模型整个丢掉，决策模型就进不了分类器列表
+  assert.equal(m.modalities, undefined)
+  // 目录价：$0.035/M 输入，输出不计
+  assert.deepEqual(m.cost, { input: 0.035, output: 0 })
+  assert.equal(m.free, undefined)
+
+  // base 里残留的 decides 不能污染聊天模型（目录说了算是）
+  const chat = entryToModel(DOC_MODEL_ENTRY, { decides: true, modalities: { input: ["text"], output: ["text"] } })
+  assert.equal(chat.decides, undefined)
+})
+
 test("catalogToModels keys by id and throws on empty", () => {
   const models = catalogToModels({ data: [DOC_MODEL_ENTRY] }, FALLBACK_MODELS)
   assert.deepEqual(Object.keys(models), ["DeepSeek-V4-Flash"])
@@ -453,8 +549,17 @@ test("catalogToModels keys by id and throws on empty", () => {
   assert.throws(() => catalogToModels(null), /catalog is empty/)
 })
 
-test("fallback models cover the two documented models", () => {
-  assert.deepEqual(Object.keys(FALLBACK_MODELS).sort(), ["DeepSeek-V4-Flash", "Qwen3.8-Flash-Next"])
+test("fallback models cover the documented chat and decision models", () => {
+  assert.deepEqual(
+    Object.keys(FALLBACK_MODELS).sort(),
+    ["Clef", "DeepSeek-V4-Flash", "Qwen3.8-Flash-Next", "d3", "d3-flash"],
+  )
+  // 3 个决策模型：标 decides、不生成文本（output 0）、context 按 32k 保守处理
+  for (const id of ["Clef", "d3", "d3-flash"]) {
+    assert.equal(FALLBACK_MODELS[id].decides, true, id)
+    assert.equal(FALLBACK_MODELS[id].limit.output, 0, id)
+    assert.equal(FALLBACK_MODELS[id].limit.context, DECISION_CONTEXT, id)
+  }
   assert.equal(FALLBACK_MODELS["DeepSeek-V4-Flash"].limit.context, 1048576)
   assert.equal(FALLBACK_MODELS["Qwen3.8-Flash-Next"].limit.context, 262144)
   assert.deepEqual(FALLBACK_MODELS["Qwen3.8-Flash-Next"].modalities.input, ["text", "image"])
@@ -480,18 +585,52 @@ test("isChatModel filters aux-router / audio / ocr services", () => {
   assert.equal(isChatModel({ id: "Y" }), true)
 })
 
-test("catalogToModels drops non-chat entries and keeps chat models", () => {
+test("isDecisionModel reads the decision output modality, from either field", () => {
+  assert.equal(isDecisionModel(DOC_DECISION_ENTRY), true)
+  // 顶层 output 也认（有的目录条目只有它）
+  assert.equal(isDecisionModel({ id: "d3", output: ["decision"] }), true)
+  assert.equal(isDecisionModel({ id: "X", architecture: { output_modalities: ["text", "decision"] } }), true)
+  // 聊天 / 语音 / OCR 都不是
+  assert.equal(isDecisionModel(DOC_MODEL_ENTRY), false)
+  assert.equal(isDecisionModel({ id: "V", architecture: { output_modalities: ["audio"] } }), false)
+  assert.equal(isDecisionModel({ id: "Y" }), false)
+  assert.equal(isDecisionModel(null), false)
+})
+
+test("catalogToModels keeps chat and decision entries, drops audio / ocr", () => {
   const models = catalogToModels(
     {
       data: [
         DOC_MODEL_ENTRY,
+        DOC_DECISION_ENTRY,
         { id: "OmniVoice", supported_parameters: [], architecture: { output_modalities: ["audio"] } },
+        { id: "MinerU2.5-Pro", supported_parameters: [], architecture: { output_modalities: ["ocr"] } },
       ],
     },
     FALLBACK_MODELS,
   )
-  assert.deepEqual(Object.keys(models), ["DeepSeek-V4-Flash"])
-  assert.throws(() => catalogToModels({ data: [{ id: "Clef", supported_parameters: [] }] }), /no chat models/)
+  assert.deepEqual(Object.keys(models), ["DeepSeek-V4-Flash", "d3-flash"])
+  assert.equal(models["DeepSeek-V4-Flash"].decides, undefined)
+  assert.equal(models["d3-flash"].decides, true)
+  // 目录里没有决策模型不是错（两站都可能只列聊天模型）
+  assert.deepEqual(Object.keys(catalogToModels({ data: [DOC_MODEL_ENTRY] })), ["DeepSeek-V4-Flash"])
+  // 一个能用的都没有才兜底回静态表
+  assert.throws(
+    () =>
+      catalogToModels({
+        data: [
+          { id: "OmniVoice", supported_parameters: [], architecture: { output_modalities: ["audio"] } },
+          { id: "MinerU2.5-Pro", supported_parameters: [], architecture: { output_modalities: ["ocr"] } },
+        ],
+      }),
+    /no chat or decision models/,
+  )
+})
+
+test("catalogToModels accepts a catalog of decision models alone", () => {
+  const models = catalogToModels({ data: [DOC_DECISION_ENTRY] })
+  assert.deepEqual(Object.keys(models), ["d3-flash"])
+  assert.equal(models["d3-flash"].decides, true)
 })
 
 test("entryToModel treats context_length 0 as unknown", () => {
@@ -611,6 +750,35 @@ test("costOfStreamText finds cost in SSE chunks", () => {
   assert.equal(costOfStreamText(sse), 2.415e-6)
   // 无 usage 的流
   assert.equal(costOfStreamText('data: {"choices":[{}]}\n\n'), null)
+})
+
+test("lab fetch records usage.cost from System One answers (not only chat)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "magpie-points-"))
+  const orig = globalThis.fetch
+  setLedgerDir(dir)
+  globalThis.fetch = async () =>
+    Response.json({
+      model: "d3-flash",
+      answers: { ok: { type: "noul", noul: 0.99, confidence: 0.99 } },
+      usage: { input_tokens: 53, output_tokens: 0, cost: 0.000001855 },
+    })
+  try {
+    const hooks = await AmdCloudLabPlugin()
+    const loader = await hooks.auth.loader(async () => ({ type: "api", key: "lab-decide-key" }))
+    const res = await loader.fetch(LAB_MODEL_API_BASE + "/systemone", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "d3-flash", state: { text: "ping" }, questions: { ok: { type: "noul", instructions: "Is this a test?" } } }),
+    })
+    assert.equal((await res.json()).answers.ok.noul, 0.99)
+    const s = spentFor("lab-decide-key")
+    assert.equal(s.calls, 1)
+    assert.equal(s.byModel["d3-flash"], 0.000001855)
+  } finally {
+    globalThis.fetch = orig
+    setLedgerDir(null)
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("recordCost accumulates per account and estimateWindow shapes the usage payload", () => {

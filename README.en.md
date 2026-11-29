@@ -20,6 +20,7 @@ Once connected, every agent — Claude Code, Codex, OpenCode and more — can ca
   - `amd-cloud-lab` (International): no usage API, so the quota slot shows the profile link plus a **locally estimated total** (the plugin accumulates `usage.cost` from each response in-process, labeled "local estimate" — usage before install or since the last restart is not included). **Points are a 30-day period total (10 pts), not a daily reset**; **the authoritative balance and history are on the [TokenLab profile page](https://notebooks.amd.com/profile)**.
   - Both sites label these numbers **pts (points)** and state outright they are free-tier quota tracking, not charges; the China API fields are named `daily_cost_*_usd` but carry the exact same values (1 pt ≡ 1 nominal USD), so the plugin displays them as pts. Each TokenLab chat response carries `usage.cost` (pts for that call, a non-standard field verified to match the catalog math) — since magpie's gateway cannot price `amd-cloud-lab` from models.dev, the plugin records it as an in-process local estimate and labels it clearly.
 - **Model picker / agents**: chat models come from each site's `GET /v1/models`. Each site and API key refreshes at most once every 60 seconds per plugin process, and concurrent lookups share one refresh. After HTTP 429, the plugin waits at least 60 seconds or the longer `Retry-After` delay. It serves the last successful catalog during that time, or the static list if none is available. Catalog cooldown does not change chat or usage requests.
+- **Decision models (System One)**: three question-answering classifier models per site, `Clef` / `d3` / `d3-flash` — never in an agent's model list, and not for chat; set one as a routing group's `classifier=` and the group picks its model and effort by intent (see "Decision models").
 - **Gateway `GET /v1/magpie/quotas`** exposes the same quota to external tooling.
 - 401 marks the account for re-login, 429/5xx fail over to the next account/model — all native magpie behavior.
 
@@ -61,9 +62,9 @@ Prerequisite: an [AMD AI Developer Program](https://developer.amd.com/) account 
 
 Both sites can be signed in and used at the same time; model ids do not collide.
 
-## Models (reconciled with the live catalog on 2026-11-01: 15 entries, 10 of them chat models; `GET /v1/models` is the live source of truth)
+## Models (reconciled with the live catalog on 2026-11-29: 14 entries — 11 chat models, 3 decision models; `GET /v1/models` is the live source of truth)
 
-The catalog also contains 5 non-chat entries — Clef/d3/d3-flash are Model Ops internal routing/decision services (output `decision`), OmniVoice is speech (`audio`), MinerU2.5-Pro is document parsing (`ocr`). The plugin keeps only entries whose output modality includes `text` and that declare request parameters.
+The catalog holds three **decision models** — `Clef` / `d3` / `d3-flash` (Model Ops' System One routing/decision services, output modality `decision`). The plugin keeps them and marks them `decides: true`: magpie offers them as a routing group's classifier and hides them from agents. Any other non-chat entry (speech `audio`, document parsing `ocr`) is still filtered out.
 
 | Model | Context | Image input | $/M (in/out) |
 | --- | --- | --- | --- |
@@ -71,6 +72,7 @@ The catalog also contains 5 non-chat entries — Clef/d3/d3-flash are Model Ops 
 | DeepSeek-V4-Flash | 1,048,576 | ❌ | 0.14 / 0.28 |
 | GLM-5.3-Flash | 262,144 | ❌ | 0.28 / 0.56 |
 | MiMo-V2.6-Flash | 1,048,576 | ✅ | 0.14 / 0.28 |
+| Hy4-flash | 1,048,320 | ✅ | 0.14 / 0.28 |
 | Qwen3.8-Flash-Next | 262,144 | ✅ | 0.14 / 0.28 |
 | Qwen3.8-27B | 262,144 | ✅ | 0.035 / 0.07 |
 | Gemma-4-31B-IT | 262,144 | ✅ | 0.035 / 0.07 |
@@ -80,9 +82,9 @@ The catalog also contains 5 non-chat entries — Clef/d3/d3-flash are Model Ops 
 
 Effort levels (`reasoning_effort` → magpie `variants`, switch in the model picker): DeepSeek-V4-Flash has six (minimal→max, no thinking by default), Qwen3.8-Flash-Next four (none/low/medium/xhigh, **thinking on by default at xhigh**) — `medium`/`low` verified accepted. Other models are mapped from catalog metadata (context/pricing/capabilities); the catalog carries no effort info for them.
 
-### International `amd-cloud-lab` models (reconciled with the console on 2026-11-13: 10 entries, 7 chat models; `GET /v1/models` is the live source of truth)
+### International `amd-cloud-lab` models (reconciled with the console on 2026-11-13: 10 entries — 7 chat + 3 decision models; `GET /v1/models` is the live source of truth)
 
-The catalog also contains three aux routing/decision services (Clef/d3/d3-flash, non-chat); the plugin keeps only entries whose output modality includes `text` and that declare request parameters. The catalog carries no pricing field — all prices below come from the console cards, confirmed one by one:
+The catalog also contains three decision models (Clef/d3/d3-flash, System One, non-chat): the plugin marks them `decides: true` and hides them from agents. The catalog carries no pricing field — all prices below come from the console cards, confirmed one by one:
 
 | Model | Context | Image input | pts/M (in/out/cache-read) |
 | --- | --- | --- | --- |
@@ -100,11 +102,36 @@ Prices match the China site model-for-model (same pts system); the console's 073
 
 - **Points are a 30-day period total** (10 pts), not a daily reset; service stops when spent, no paid tier.
 - **Rate limit 20 requests per minute** — whole account, per model (FAQ wording), tighter than the China site; no concurrency figure is published, the plugin keeps 8.
-- **Decision models Clef/d3/d3-flash use `/v1/systemone`** (`state` + `questions` payload), not chat — the plugin filters them out of the model picker.
+- **Decision models Clef/d3/d3-flash use `/v1/systemone`** (`state` + `questions` payload), not chat — the plugin marks them `decides: true`, so they are only selectable as a routing group's classifier and never appear in an agent's model list; chat sent to them is refused by magpie.
 - Each model card's "X% used" is **not** your account usage (its meaning is unexplained); don't read it as quota.
 - Error semantics: 402/403 usually mean points exhausted or missing access; 401 means key expired/invalid — handle both on the profile page.
 
 **Pricing provenance & verification**: models.dev and magpie both express `cost` as USD per million tokens; the plugin converts AMD's per-token catalog prices ×1e6 and cross-checked them against actual billing via `/v1/usage` (input/output/cache-read/reasoning tokens all match the catalog; Qwen's reasoning tokens are billed as output but reported separately from `completion_tokens`). models.dev's `amd` entry has all costs at 0 (unmaintained), and its `deepseek` entry for the same model names is DeepSeek's own API pricing ($0.15/$0.60) — treat the AMD catalog as the source of truth. Quota is displayed in the console's **pts** unit (same values as the API's `*_usd` fields, 1 pt ≡ 1 nominal USD, not real charges).
+
+## Decision models (System One)
+
+Each site also serves three **decision models**: `Clef`, `d3` and `d3-flash`. They do not chat — they answer typed questions (multiple choice, yes/no, a score) about a state. AMD's `/v1/models` lists them with `output: ["decision"]`; magpie calls that API System One (TypeSafe's decision API, the same protocol as vLLM's `/v1/systemone`).
+
+- The plugin sets `decide: true` on the provider in `config`, and `decides: true` on these three models;
+- magpie therefore offers them as a **routing group's classifier** and hides them from agents; a chat request sent to one is refused (`only decides`);
+- magpie asks its questions at `POST {baseURL}/systemone` with `{"model","questions","state"}`, and reads `{"model","answers":{…}}` — each answer carries `choice` / `noul` / `score`, `probabilities` and `confidence`, exactly vLLM's System One shape, forwarded by the plugin unchanged;
+- per request: up to 64 questions, 26 options in a choice, 10 levels in a score. Each question reads one token, so it is fast and cheap in points.
+
+Use them from magpie's Routing settings (or the CLI):
+
+```sh
+magpie group set coding classifier=amd-cloud/d3-flash effort=auto
+magpie group rule add coding use=amd-cloud/DeepSeek-V4-Flash intent="change code, run tests, fix a bug"
+magpie group rule add coding use=amd-cloud/Qwen3.8-27B intent="explain a concept, look something up"
+```
+
+`d3` is the surer one, `d3-flash` the faster; on the international site use `amd-cloud-lab/` as the prefix.
+
+Notes:
+
+- They share the **daily points** with the chat models: billed at the catalog's $0.035/M input, nothing for output, and 429 once the allowance is gone.
+- Do not put one in an agent's model picker: magpie refuses it (`only decides`). They are only selectable as a group's classifier.
+- A group without `classifier=` never calls them.
 
 ## Behavior notes (official docs + real-machine findings)
 
@@ -133,12 +160,12 @@ Prices match the China site model-for-model (same pts system); the console's 073
 ## Privacy & security
 
 - Keys are stored in magpie's config directory (`plugin-auth.json`, permission 600).
-- The plugin talks to exactly two official hosts: `developer.amd.com.cn` (China: inference, model catalog and quota `/v1/usage`) and `api.tokenlab.amd.com` (International: inference and model catalog). It sees what any request to the vendor sees — your conversation, tools and their results — and logs/uploads nothing else.
+- The plugin talks to exactly two official hosts: `developer.amd.com.cn` (China: inference, decisions `/v1/systemone`, model catalog and quota `/v1/usage`) and `api.tokenlab.amd.com` (International: inference, decisions `/v1/systemone` and model catalog). It sees what any request to the vendor sees — your conversation, tools and their results — and logs/uploads nothing else.
 
 ## Development
 
 ```sh
-node --test test/amd-cloud.test.mjs   # 24 unit tests: dual-provider factory / catalog mapping / chat filter / usage mapping + fetch wrapper (stubbed global fetch)
+node --test test/amd-cloud.test.mjs   # 40 unit tests: dual-provider factory / catalog mapping (chat + decision) / usage mapping / local accounting + fetch wrapper (stubbed global fetch)
 ```
 
 Sandbox check (keeps your real magpie config untouched):
@@ -154,7 +181,9 @@ m plugin --json
 
 - `limit.output = 16384` is a conservative guess; the max output token count is not published.
 - Effort variants: DeepSeek `medium` and Qwen3.8-Flash-Next `low` verified accepted (2026-11-01); the rest follow the official model pages, not exercised one by one.
-- The static fallbacks cover the documented models (2 China, 7 International); anything else comes from the live catalog once signed in.
+- The static fallbacks cover the documented models (2 chat + 3 decision on China, 7 chat + 3 decision on International); anything else comes from the live catalog once signed in.
+- Decision models take a `context` of 32,768 from the published per-question cap (the catalog reports 0, unknown); a live `/v1/systemone` answer could not be captured on 2026-11-29 (the daily allowance was already spent, HTTP 429) and is still to be confirmed.
+- The International decision models' price ($0.035/M input, nothing for output) follows the China catalog; it was not checked card by card in the TokenLab console.
 - The exact points formula is not published (qualitative: tokens × per-model rate); no concurrency figure is published.
 
 ## License
