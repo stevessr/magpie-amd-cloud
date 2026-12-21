@@ -30,7 +30,7 @@ import {
 } from "./lib/platform.mjs"
 import { FALLBACK_MODELS, LAB_FALLBACK_MODELS, catalogToModels } from "./lib/catalog.mjs"
 import { usageToMagpie } from "./lib/usage.mjs"
-import { recordCost, estimateWindow, setLedgerDir, costOfResponse, costOfStreamText } from "./lib/points.mjs"
+import { recordCost, recordServerQuotaFromHeaders, estimateWindow, setLedgerDir, costOfResponse, costOfStreamText } from "./lib/points.mjs"
 
 // 官方限流：每密钥 30 RPM / 8 并发（国内站文档）；账号 20 RPM。两站共用口径。
 const MAX_CONCURRENCY = 8
@@ -42,10 +42,12 @@ function retryDelay(header, now) {
   return Number.isFinite(delay) ? Math.max(MODEL_REFRESH_MS, delay) : MODEL_REFRESH_MS
 }
 
-// lab 的 fetch：透传请求，并从响应里抓 usage.cost（TokenLab 自报的 points 消耗，
-// 非标字段）按账号持久化累计——magpie 网关不认识该字段，插件自己记账给 usage 钩子用。
-// 流式响应的 usage 在最后一个 chunk，后台 reader 逐块累计缓冲后提取（不阻塞主流）；
-// 决策（System One）响应是普通 JSON，与聊天响应同一处取 cost（网关不给就什么也不记）。
+// lab 的 fetch：透传请求，并从响应里抓两类记账数据——
+// ① 响应头 x-ratelimit-*-user-budget-usd（服务端真值：含装插件前消耗的实时剩余 pts，
+//    头在响应开始时就到，流式/非流式都有）；
+// ② usage.cost（TokenLab 自报的本次消耗，非标字段；magpie 网关不认识，插件自己累计
+//    做本地预估，流式的在最后一个 chunk，后台 reader 扫描，不阻塞主流；
+//    决策 System One 响应是普通 JSON，与聊天响应同一处取 cost，网关不给就什么也不记）。
 function labFetch(key) {
   return async function fetch(input, init) {
     const headers = new Headers(init?.headers)
@@ -54,8 +56,11 @@ function labFetch(key) {
     // 直接写 fetch() 会递归调用自己（真机实测栈溢出 502）
     const res = await globalThis.fetch(input, { ...init, headers })
     try {
-      const url = String(input)
+      // input 可能是字符串 URL 也可能是 Request 对象（Request 有 .url）
+      const url = typeof input === "string" ? input : input?.url ?? String(input)
       if (res.ok && (url.includes("/chat/completions") || url.includes("/systemone"))) {
+        // 服务端真值先行：无论流式与否，头此刻已完整可用。
+        recordServerQuotaFromHeaders(key, res.headers)
         const model = (() => {
           try {
             return JSON.parse(String(init?.body)).model
@@ -231,8 +236,8 @@ export const AmdCloudLabPlugin = makePlugin({
   // 国际站控制台同样列出 Clef / d3 / d3-flash，/v1/systemone 路由存在（无 key 401）。
   decide: true,
   // 国际站没有用量端点（/v1/usage 404）；points 是 30 天周期总量（非每日重置）。
-  // 窗口给「本地预估已用」：插件从每次响应的 usage.cost 自行累计（进程内），
-  // 与个人页的实际余额对不上属预期——精确值与续期都在个人页操作。
+  // 窗口优先服务端真值（响应头 x-ratelimit，含装插件前消耗）；本地预估是对账参考。
+  // 用量已经官方显示，error 里只保留网页专属的事：续期与逐笔明细（Points history）。
   async usage(getAuth) {
     const auth = await getAuth()
     if (auth?.type !== "api") {
@@ -241,7 +246,7 @@ export const AmdCloudLabPlugin = makePlugin({
     const est = estimateWindow(auth.key ?? auth.accountId ?? "default")
     return {
       ...est,
-      error: `Points（30 天周期总量）与实际用量、续期请到个人页：${LAB_PROFILE_URL}`,
+      error: `Points（30 天周期总量）续期与逐笔明细请到个人页：${LAB_PROFILE_URL}`,
     }
   },
 })

@@ -26,7 +26,7 @@
     "systemone",
     "decision-model"
   ],
-  "license": "MIT",
+  "license": "Apache-2.0",
   "author": "aqiu817",
   "repository": {
     "type": "git",
@@ -42,5 +42,8 @@
       "en": "Use AMD Radeon Cloud and TokenLab models with API key sign-in, live catalogs, rolling quota and local point estimates.",
       "zh": "用 API Key 接入 AMD Radeon Cloud 与 TokenLab：动态模型目录、直连对话、滚动额度与本地积分预估。"
     }
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
   }
 }
